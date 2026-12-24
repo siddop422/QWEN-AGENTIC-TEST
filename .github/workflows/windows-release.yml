@@ -31,6 +31,22 @@ jobs:
           }
           Write-Host "Found Lumen Keeper C++ game source."
 
+      - name: Register OpenGL texture-unit function with GLFW loader
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $path = "project/lighthouse/src/main.cpp"
+          $source = [System.IO.File]::ReadAllText($path)
+          if (-not $source.Contains("PFNGLACTIVETEXTUREPROC, glActiveTexture")) {
+            $index = $source.IndexOf("#define GLFN(X)")
+            if ($index -lt 0) { throw "OpenGL function-loader macro was not found." }
+            $newline = $source.IndexOf("`n", $index)
+            if ($newline -lt 0) { throw "Could not locate the function-loader macro line break." }
+            $source = $source.Insert($newline + 1, " X(PFNGLACTIVETEXTUREPROC, glActiveTexture) \`n")
+            [System.IO.File]::WriteAllText($path, $source)
+          }
+          Write-Host "Registered glActiveTexture through glfwGetProcAddress."
+
       - name: Install MinGW and GLFW
         uses: msys2/setup-msys2@v2
         with:
