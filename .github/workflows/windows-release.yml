@@ -1,0 +1,159 @@
+name: Build Windows EXE and Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "workspace.tar.gz"
+      - ".github/workflows/windows-release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Extract uploaded project archive
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "workspace.tar.gz")) {
+            throw "workspace.tar.gz was not found in the repository."
+          }
+          New-Item -ItemType Directory -Force -Path "project" | Out-Null
+          tar -xzf "workspace.tar.gz" -C "project"
+          Write-Host "Project files:"
+          Get-ChildItem "project" -Recurse -File |
+            Select-Object -First 200 FullName, Length |
+            Format-Table -AutoSize
+          if (-not (Get-ChildItem "project" -Recurse -File | Select-Object -First 1)) {
+            throw "The uploaded archive is empty."
+          }
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build application
+        id: build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = (Resolve-Path "project").Path
+          $files = @(Get-ChildItem $root -Recurse -File -ErrorAction SilentlyContinue)
+          $csproj = $files | Where-Object { $_.Extension -eq ".csproj" } | Select-Object -First 1
+          $sln = $files | Where-Object { $_.Extension -eq ".sln" -or $_.Name -like "*.slnx" } | Select-Object -First 1
+          $package = $files | Where-Object { $_.Name -eq "package.json" } | Select-Object -First 1
+          $pyFiles = @($files | Where-Object {
+            $_.Extension -eq ".py" -and $_.FullName -notmatch "\\(venv|\.venv|\.git|__pycache__|tests?)\\"
+          })
+
+          New-Item -ItemType Directory -Force -Path "release-package" | Out-Null
+
+          if ($csproj -or $sln) {
+            $projectFile = if ($csproj) { $csproj.FullName } else { $sln.FullName }
+            dotnet publish $projectFile -c Release -r win-x64 --self-contained true /p:PublishSingleFile=true /p:IncludeNativeLibrariesForSelfExtract=true -o "publish"
+            if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed." }
+            $exe = Get-ChildItem "publish" -Filter "*.exe" | Select-Object -First 1
+            if (-not $exe) { throw "The .NET publish output did not contain an EXE." }
+            Copy-Item "publish\\*" "release-package" -Recurse -Force
+            Copy-Item $exe.FullName "QWEN-AGENTIC-TEST.exe" -Force
+          }
+          elseif ($pyFiles.Count -gt 0) {
+            $preferred = @("main.py","app.py","gui.py","run.py","agent.py","__main__.py")
+            $entry = $null
+            foreach ($name in $preferred) {
+              $entry = $pyFiles | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+              if ($entry) { break }
+            }
+            if (-not $entry) { $entry = $pyFiles | Sort-Object { $_.FullName.Length } | Select-Object -First 1 }
+            Write-Host "Python entry point: $($entry.FullName)"
+
+            $requirements = $files | Where-Object { $_.Name -eq "requirements.txt" } | Select-Object -First 1
+            if ($requirements) {
+              python -m pip install --upgrade pip
+              python -m pip install -r $requirements.FullName
+              if ($LASTEXITCODE -ne 0) { throw "Installing requirements.txt failed." }
+            }
+            python -m pip install pyinstaller
+            if ($LASTEXITCODE -ne 0) { throw "Installing PyInstaller failed." }
+
+            $args = @("--noconfirm","--clean","--onefile","--name","QWEN-AGENTIC-TEST","--distpath","dist","--workpath","build","--specpath","build")
+            $resourceNames = @("assets","data","config","configs","prompts","templates","static","web","ui","frontend","resources")
+            foreach ($dirName in $resourceNames) {
+              $dir = Get-ChildItem $root -Directory -Recurse | Where-Object { $_.Name -eq $dirName } | Select-Object -First 1
+              if ($dir) {
+                $args += @("--add-data",("$($dir.FullName);$dirName"))
+                Copy-Item $dir.FullName "release-package\\$dirName" -Recurse -Force
+              }
+            }
+            $args += $entry.FullName
+            & python -m PyInstaller @args
+            if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed to build the executable." }
+            Copy-Item "dist\\QWEN-AGENTIC-TEST.exe" "QWEN-AGENTIC-TEST.exe" -Force
+            Copy-Item "dist\\QWEN-AGENTIC-TEST.exe" "release-package\\QWEN-AGENTIC-TEST.exe" -Force
+
+            $readme = $files | Where-Object { $_.Name -match "^(README|LICENSE)(\\..*)?$" } | Select-Object -First 3
+            foreach ($doc in $readme) { Copy-Item $doc.FullName "release-package" -Force }
+          }
+          elseif ($package) {
+            $packageRoot = Split-Path $package.FullName -Parent
+            Push-Location $packageRoot
+            if (Test-Path "package-lock.json") { npm ci } else { npm install }
+            if ($LASTEXITCODE -ne 0) { throw "npm dependency installation failed." }
+            if (Test-Path "node_modules/electron") {
+              npx electron-builder --win portable --x64
+              if ($LASTEXITCODE -ne 0) { throw "electron-builder failed." }
+              $built = Get-ChildItem "dist" -Filter "*.exe" | Select-Object -First 1
+              if (-not $built) { throw "Electron build did not produce an EXE." }
+              Copy-Item $built.FullName "QWEN-AGENTIC-TEST.exe" -Force
+              Copy-Item $built.FullName "release-package\\QWEN-AGENTIC-TEST.exe" -Force
+              Get-ChildItem "dist" -File | Where-Object { $_.Extension -ne ".exe" } | Copy-Item -Destination "release-package" -Force
+            } else {
+              throw "A package.json was found, but this does not appear to be an Electron desktop app. A desktop EXE cannot be produced safely without a desktop wrapper."
+            }
+            Pop-Location
+          }
+          else {
+            $listing = $files | Select-Object -ExpandProperty FullName
+            $listing | Out-File "project-files.txt"
+            throw "No supported .NET, Python, or Electron application entry point was found. See the project file listing in the workflow artifact."
+          }
+
+          if (-not (Test-Path "QWEN-AGENTIC-TEST.exe")) {
+            throw "Build completed without producing QWEN-AGENTIC-TEST.exe."
+          }
+          Compress-Archive -Path "release-package\\*" -DestinationPath "QWEN-AGENTIC-TEST-Windows.zip" -Force
+          Write-Host "Built EXE and ZIP:"
+          Get-Item "QWEN-AGENTIC-TEST.exe","QWEN-AGENTIC-TEST-Windows.zip" | Select-Object Name,Length
+
+      - name: Upload build diagnostics and files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-build-output
+          path: |
+            QWEN-AGENTIC-TEST.exe
+            QWEN-AGENTIC-TEST-Windows.zip
+            project-files.txt
+            project/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Publish GitHub Release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: QWEN-AGENTIC-TEST v1.0.${{ github.run_number }} (Windows)
+          generate_release_notes: true
+          files: |
+            QWEN-AGENTIC-TEST.exe
+            QWEN-AGENTIC-TEST-Windows.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
